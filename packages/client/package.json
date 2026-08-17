@@ -28,6 +28,7 @@
     "dev": "bun run build",
     "format": "prettier --check . --ignore-path ../../.gitignore",
     "lint": "eslint",
+    "test": "bun test src",
     "prepublishOnly": "bun run build"
   },
   "author": "Luis Tanica <matallui@gmail.com>",
