@@ -95,8 +95,15 @@ class FakeSignaling extends EventEmitter {
 }
 
 class FakeMediaStream {
+  readonly id = "stream-id";
+  #tracks: unknown[];
+
+  constructor(tracks: unknown[] = []) {
+    this.#tracks = tracks;
+  }
+
   getTracks() {
-    return [];
+    return this.#tracks;
   }
 }
 
@@ -140,15 +147,79 @@ describe("Room call failure isolation", () => {
     return channel;
   };
 
-  test("send attempts every call and rethrows the first failure", () => {
+  test("send skips pending calls and delivers only to ready calls", () => {
     const { signaling, room } = setup();
     joinPeer(signaling, "peer-unready", "connecting");
     joinPeer(signaling, "peer-ready", "open");
 
-    expect(() => room.send("hello")).toThrow(
-      "Connection is not established yet.",
-    );
+    expect(() => room.send("hello")).not.toThrow();
     expect(channelOf(0).sent).toEqual([]);
+    expect(channelOf(1).sent).toEqual(["hello"]);
+  });
+
+  test("send skips a pending first call and still delivers to a later ready call", () => {
+    const { signaling, room } = setup();
+    joinPeer(signaling, "peer-pending-first", "connecting");
+    joinPeer(signaling, "peer-ready-second", "open");
+
+    expect(() => room.send("hello")).not.toThrow();
+    expect(channelOf(0).sent).toEqual([]);
+    expect(channelOf(1).sent).toEqual(["hello"]);
+  });
+
+  test("send with every call pending delivers nothing and does not throw", () => {
+    const { signaling, room } = setup();
+    joinPeer(signaling, "peer-a", "connecting");
+    joinPeer(signaling, "peer-b", "connecting");
+
+    expect(() => room.send("hello")).not.toThrow();
+    expect(channelOf(0).sent).toEqual([]);
+    expect(channelOf(1).sent).toEqual([]);
+  });
+
+  test("send to a targeted pending call skips it without throwing", () => {
+    const { signaling, room } = setup();
+    joinPeer(signaling, "peer-pending", "connecting");
+    joinPeer(signaling, "peer-ready", "open");
+
+    expect(() => room.send("hello", "peer-pending")).not.toThrow();
+    expect(channelOf(0).sent).toEqual([]);
+    expect(channelOf(1).sent).toEqual([]);
+  });
+
+  test("send replays nothing when a skipped pending call later becomes ready", () => {
+    const { signaling, room } = setup();
+    joinPeer(signaling, "peer-pending", "connecting");
+
+    expect(() => room.send("hello")).not.toThrow();
+    expect(channelOf(0).sent).toEqual([]);
+
+    // The call becomes ready later: the skipped message is not replayed.
+    channelOf(0).readyState = "open";
+    expect(channelOf(0).sent).toEqual([]);
+
+    // An explicit new send reaches the now-ready call exactly once.
+    expect(() => room.send("later")).not.toThrow();
+    expect(channelOf(0).sent).toEqual(["later"]);
+  });
+
+  test("send isolates a ready call's failure and rethrows the first value after attempting the rest", () => {
+    const { signaling, room } = setup();
+    joinPeer(signaling, "peer-throwing", "open");
+    joinPeer(signaling, "peer-ready", "open");
+    const failure = new Error("channel exploded");
+    channelOf(0).send = () => {
+      throw failure;
+    };
+
+    let caught: unknown;
+    try {
+      room.send("hello");
+      expect.unreachable("must rethrow");
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBe(failure);
     expect(channelOf(1).sent).toEqual(["hello"]);
   });
 
@@ -197,20 +268,83 @@ describe("Room call failure isolation", () => {
     expect(channelOf(0).sent).toEqual([]);
   });
 
-  test("addStream attempts every call and rethrows the first failure", () => {
+  test("addStream skips pending calls entirely: no metadata message and no stream", () => {
     const { signaling, room } = setup();
     joinPeer(signaling, "peer-unready", "connecting");
     joinPeer(signaling, "peer-ready", "open");
-    const stream = new FakeMediaStream() as unknown as MediaStream;
+    const track = { id: "track-1" };
+    const stream = new FakeMediaStream([track]) as unknown as MediaStream;
 
-    expect(() => room.addStream(stream)).toThrow(
-      "Connection is not established yet.",
-    );
-    // The ready peer still received the stream-meta message.
+    expect(() => room.addStream(stream, "meta")).not.toThrow();
+    // Pending call: whole Call.addStream skipped — no stream-meta message, no track.
+    expect(channelOf(0).sent).toEqual([]);
+    expect(FakePeerConnection.instances[0]?.addedTracks).toEqual([]);
+    // Ready call: the whole Call.addStream runs — metadata message and track.
     expect(channelOf(1).sent).toHaveLength(1);
     expect(JSON.parse(channelOf(1).sent[0] ?? "")).toMatchObject({
       type: "[artico]",
     });
+    expect(FakePeerConnection.instances[1]?.addedTracks).toEqual([track]);
+  });
+
+  test("addStream with every call pending adds nothing and does not throw", () => {
+    const { signaling, room } = setup();
+    joinPeer(signaling, "peer-a", "connecting");
+    const stream = new FakeMediaStream([
+      { id: "track-1" },
+    ]) as unknown as MediaStream;
+
+    expect(() => room.addStream(stream)).not.toThrow();
+    expect(channelOf(0).sent).toEqual([]);
+    expect(FakePeerConnection.instances[0]?.addedTracks).toEqual([]);
+  });
+
+  test("addStream replays nothing when a skipped pending call later becomes ready", () => {
+    const { signaling, room } = setup();
+    joinPeer(signaling, "peer-pending", "connecting");
+    const track = { id: "track-1" };
+    const stream = new FakeMediaStream([track]) as unknown as MediaStream;
+
+    expect(() => room.addStream(stream, "meta")).not.toThrow();
+    expect(channelOf(0).sent).toEqual([]);
+    expect(FakePeerConnection.instances[0]?.addedTracks).toEqual([]);
+
+    // The call becomes ready later: neither the metadata nor the stream is replayed.
+    channelOf(0).readyState = "open";
+    expect(channelOf(0).sent).toEqual([]);
+    expect(FakePeerConnection.instances[0]?.addedTracks).toEqual([]);
+
+    // An explicit new addStream reaches the now-ready call exactly once.
+    expect(() => room.addStream(stream, "meta")).not.toThrow();
+    expect(channelOf(0).sent).toHaveLength(1);
+    expect(FakePeerConnection.instances[0]?.addedTracks).toEqual([track]);
+  });
+
+  test("addStream isolates a ready call's failure and rethrows the first value after attempting the rest", () => {
+    const { signaling, room } = setup();
+    joinPeer(signaling, "peer-throwing", "open");
+    joinPeer(signaling, "peer-ready", "open");
+    const failure = new Error("channel exploded");
+    channelOf(0).send = () => {
+      throw failure;
+    };
+    const stream = new FakeMediaStream([
+      { id: "track-1" },
+    ]) as unknown as MediaStream;
+
+    let caught: unknown;
+    try {
+      room.addStream(stream);
+      expect.unreachable("must rethrow");
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBe(failure);
+    // The other ready call still received the whole addStream.
+    expect(channelOf(1).sent).toHaveLength(1);
+    expect(FakePeerConnection.instances[1]?.addedTracks).toEqual([
+      { id: "track-1" },
+    ]);
   });
 
   test("leave hangs up every call even when one hangup fails", () => {
